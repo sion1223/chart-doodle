@@ -8,7 +8,7 @@
 // 2. Otherwise generates new art through the BAZE image API from the line sketch,
 //    stores it in Storage (bucket "doodle-art") with its signature, and returns it.
 //
-// Secrets: BAZE_API_KEY (required). Optional: BAZE_IMAGE_MODEL, DOODLE_IP_DAILY_LIMIT, DOODLE_GLOBAL_DAILY_LIMIT, DOODLE_MATCH_RMS.
+// Secrets: BAZE_API_KEY (required). Optional: BAZE_IMAGE_MODEL, DOODLE_STYLE, DOODLE_IP_DAILY_LIMIT, DOODLE_GLOBAL_DAILY_LIMIT, DOODLE_MATCH_RMS.
 // Deploy:  supabase functions deploy chart-doodle-art --no-verify-jwt
 
 import { createClient } from "npm:@supabase/supabase-js@2.45.4";
@@ -24,7 +24,38 @@ const MODEL = Deno.env.get("BAZE_IMAGE_MODEL") ?? "gemini-3.1-flash-lite-image";
 const IP_LIMIT = +(Deno.env.get("DOODLE_IP_DAILY_LIMIT") ?? 20);
 const GLOBAL_LIMIT = +(Deno.env.get("DOODLE_GLOBAL_DAILY_LIMIT") ?? 150);
 // Reuse when the root-mean-square gap between shapes is under this (fraction of chart height).
-const MATCH_RMS = +(Deno.env.get("DOODLE_MATCH_RMS") ?? 0.09);
+// 0.06 keeps reused art close enough that the page can line it up with the new chart.
+const MATCH_RMS = +(Deno.env.get("DOODLE_MATCH_RMS") ?? 0.06);
+
+// Drawing style. Each style keeps its own saved art (it is stored with the aspect, e.g. "marker2:16:9"),
+// so switching style starts a fresh set instead of reusing pictures drawn the old way.
+//   marker2 (default): clean, cute meme doodle in thick black marker that reads at a glance
+//   crayon2: kid's crayon drawing, rougher but still recognisable
+//   mspaint: the original "drawn badly on purpose" prompt (saved art from before uses plain "16:9" etc.)
+type Style = { tag: string; look: string };
+const STYLES: Record<string, Style> = {
+  marker2: {
+    tag: "marker2",
+    look:
+      `Style: a simple, funny cartoon doodle in thick black felt-tip marker on plain white paper, like a meme sticker. ` +
+      `One even, bold stroke width everywhere (about as thick as the chart line), slightly hand-drawn but confident lines, ` +
+      `simple closed shapes, big round dot eyes and a small expressive mouth. Few details: only what is needed to recognise it instantly.`,
+  },
+  crayon2: {
+    tag: "crayon2",
+    look:
+      `Style: a child's black crayon drawing on plain white paper. Thick, slightly wobbly lines of even weight, simple shapes, ` +
+      `big dot eyes and a goofy smile. Rough, but the subject must still be recognisable at a glance.`,
+  },
+  mspaint: {
+    tag: "",
+    look:
+      `Draw it badly on purpose, like someone scribbling with a mouse in MS Paint: shaky, wobbly, uneven strokes that overshoot, ` +
+      `wiggle and don't close neatly, lopsided proportions, nothing smooth or symmetrical.`,
+  },
+};
+const STYLE = STYLES[Deno.env.get("DOODLE_STYLE") ?? "marker2"] ?? STYLES.marker2;
+const styleKey = (aspect: string) => (STYLE.tag ? `${STYLE.tag}:${aspect}` : aspect);
 
 // Character list shared with the page: same as /characters.json in the repo root, minus the "look" drawing data.
 import CHARS from "./characters.json" with { type: "json" };
@@ -61,7 +92,7 @@ Deno.serve(async (req) => {
   const vec = `[${sig.map((v) => v.toFixed(4)).join(",")}]`;
 
   // 1) reuse
-  const { data: hit, error: mErr } = await sb.rpc("match_doodle_art_v2", { p_char: char, p_sig: vec, p_aspect: aspect });
+  const { data: hit, error: mErr } = await sb.rpc("match_doodle_art_v2", { p_char: char, p_sig: vec, p_aspect: styleKey(aspect) });
   if (mErr) return json({ error: `Lookup failed: ${mErr.message}` }, 500);
   const best = hit?.[0];
   const rms = best ? best.distance / Math.sqrt(SIG_LEN) : Infinity;
@@ -83,15 +114,18 @@ Deno.serve(async (req) => {
   if (!ok) return json({ error: "Daily drawing limit reached.", limited: true }, 429);
 
   const [subject, layout] = SUBJECT[char];
-  // The sketch is the page's own doodle (chart line + character strokes) at the chart area's aspect ratio,
-  // and the result is laid over the chart without moving it, so every sketch line must stay where it is.
+  // The sketch is the page's own doodle (chart line + rough character strokes) at the chart area's aspect ratio.
+  // The page lines the result up with the chart afterwards and draws the chart line itself, so the model's job is
+  // to turn the rough strokes into a clear character that is built on that line, in the same place and size.
+  // Written as one clear instruction per sentence, positive first (image models follow a described target better
+  // than a list of things to avoid).
   const prompt =
-    `The input image is a rough black doodle drawn on top of a stock price chart line (the long wiggly line from the left edge). ` +
-    `It is meant to be ${subject}: ${layout}. ` +
-    `Every black line in the image must stay exactly where it is, pixel for pixel: do not move, erase, redraw, smooth or resize any of them. ` +
-    `Finish the doodle by adding only what is missing (for example eyes, mouth, legs or missing outline pieces), attached directly to the existing lines so it reads as one continuous drawing. ` +
-    `Black ink lines only: no color, no fill, no gray, no shading, no background, no text, no frame. Plain white background. ` +
-    `Draw it badly on purpose, like someone scribbling with a mouse in MS Paint: shaky, wobbly, uneven strokes that overshoot, wiggle and don't close neatly, lopsided proportions, nothing smooth or symmetrical.`;
+    `Turn this rough sketch into a finished drawing of ${subject}. ` +
+    `The long wiggly line that starts at the left edge is a stock price chart, and it is the outline the character is built on: ${layout}. ` +
+    `Keep the whole picture exactly as framed: the chart line and every sketch stroke stay at the same position and size, with no zoom, crop, shift or tilt. ` +
+    `Redraw the rough strokes as the parts of the character they stand for, and add what is missing (face, eyes, legs, tail and so on) attached to the chart line, so that it reads as one ${subject} at first glance. ` +
+    `${STYLE.look} ` +
+    `Only black lines on a pure white background: no color, no gray, no shading or hatching, no filled areas except tiny dot eyes, no background scenery, no text, no frame.`;
 
   let r: Response;
   try {
@@ -122,7 +156,7 @@ Deno.serve(async (req) => {
   const path = `${char}/${crypto.randomUUID()}.${ext}`;
   const { error: uErr } = await sb.storage.from("doodle-art").upload(path, bytes, { contentType: type, cacheControl: "31536000" });
   if (uErr) return json({ error: `Saving the image failed: ${uErr.message}` }, 500);
-  const { error: iErr } = await sb.from("doodle_art").insert({ char, dir: Math.sign(dir), aspect, sig: vec, image_path: path, model: MODEL });
+  const { error: iErr } = await sb.from("doodle_art").insert({ char, dir: Math.sign(dir), aspect: styleKey(aspect), sig: vec, image_path: path, model: MODEL });
   if (iErr) return json({ error: `Saving the record failed: ${iErr.message}` }, 500);
 
   return json({ url: publicUrl(path), reused: false });

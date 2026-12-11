@@ -9,7 +9,7 @@ let AI_ON = true;
 const TFS = ["d", "w", "m", "h", "y"];
 const TF_BASE = { d: "d", w: "w", m: "m", h: "m", y: "m" };
 const TF_SHOW = { d: 120, w: 104, m: 120, h: 60, y: 60 };
-const ai = { key: null, img: null, layer: null, dark: null, state: "", sim: 0 };
+const ai = { key: null, img: null, layer: null, fit: null, guides: null, dark: null, state: "", sim: 0 };
 let animating = false, currentFrame = null;
 let lastPick = null, lastRank = [], animId = 0;
 // Toss light palette (TDS grey/red/blue) for canvas drawing
@@ -717,9 +717,10 @@ function draw(animate) {
   const path = mainItem ? mainItem.P : [A.L];
   const key = `${cur.id}|${tf}|${pick}|${rows[rows.length - 1][0]}|${rows.length}`;
   if (ai.key !== key) {
-    ai.key = key; ai.img = null; ai.layer = null;
+    ai.key = key; ai.img = null; ai.layer = null; ai.fit = null;
     const [aspect, ratio] = pickAspect(box), strokes = sketchStrokes(A, box, prep);
     ai.aspect = aspect;
+    { const W = box.right - box.left, H = box.bottom - box.top, n = (p) => ({ x: (p.x - box.left) / W, y: (p.y - box.top) / H }); ai.guides = [A.pts.map(n), path.map(n)]; }
     if (AI_ON && ART_API) requestArt(key, shapeSig(A, box, path), () => lineImage(strokes, ratio), pick, dir, aspect);
     else setAi("");
   }
@@ -728,9 +729,9 @@ function draw(animate) {
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     const lay = AI_ON && ai.key === key ? aiLayer() : null;
     if (lay) {
-      const W = box.right - box.left, H = box.bottom - box.top, sh = { x: 0, y: 0 };
+      const W = box.right - box.left, H = box.bottom - box.top, f = ai.fit || { dx: 0, dy: 0, s: 1 };
       ctx.save(); ctx.beginPath(); ctx.rect(box.left, box.top - 8, box.right - box.left + 6, H + 16); ctx.clip();
-      ctx.drawImage(lay, box.left + sh.x * W, box.top + sh.y * H, W, H); ctx.restore();
+      ctx.drawImage(lay, box.left + (f.dx + 0.5 * (1 - f.s)) * W, box.top + (f.dy + 0.5 * (1 - f.s)) * H, W * f.s, H * f.s); ctx.restore();
     }
     paintStrokes(ctx, prep, upto, ink, hl, !!lay);
   };
@@ -798,38 +799,101 @@ function lineImage(strokes, ratio) {
   }
   return c.toDataURL("image/png");
 }
-// Makes the AI drawing shakier: wavy strip offsets in both directions plus a faint second pass, like the crayon doodle.
-function wobble(src, seed) {
-  const W = src.width, H = src.height, r = rngOf(seed), amp = W / 280;
-  const a = document.createElement("canvas"); a.width = W; a.height = H; const ag = a.getContext("2d");
-  const f1 = 0.02 + r() * 0.012, f2 = 0.06 + r() * 0.03, p1 = r() * 6, p2 = r() * 6;
-  for (let y = 0; y < H; y += 3) ag.drawImage(src, 0, y, W, 3, Math.sin(y * f1 + p1) * amp + Math.sin(y * f2 + p2) * amp * 0.6, y, W, 3);
-  const b = document.createElement("canvas"); b.width = W; b.height = H; const bg = b.getContext("2d");
-  const f3 = 0.02 + r() * 0.012, f4 = 0.06 + r() * 0.03, p3 = r() * 6, p4 = r() * 6;
-  for (let x = 0; x < W; x += 3) bg.drawImage(a, x, 0, 3, H, x, Math.sin(x * f3 + p3) * amp + Math.sin(x * f4 + p4) * amp * 0.6, 3, H);
-  const c = document.createElement("canvas"); c.width = W; c.height = H; const cg = c.getContext("2d");
-  cg.drawImage(b, 0, 0); cg.globalAlpha = 0.45; cg.drawImage(b, amp * 0.7, amp * 0.5);
-  return c;
+/* art-process:start (also loaded by tools/art-compare.html; keep it free of page globals except clamp) */
+// Turns the AI picture into ink strength 0..1 per pixel. A narrow band (dark = ink, light = paper) drops
+// JPEG halos and light gray shading instead of keeping them half-visible.
+function inkAlpha(p) {
+  const a = new Float32Array(p.length / 4);
+  for (let i = 0, j = 0; i < p.length; i += 4, j++) {
+    const lum = 0.3 * p[i] + 0.59 * p[i + 1] + 0.11 * p[i + 2];
+    const t = clamp((175 - lum) / 60, 0, 1);
+    a[j] = t * t * (3 - 2 * t);
+  }
+  return a;
 }
+// Image models redraw the sketch a little off (shifted or slightly zoomed). Finds the shift and zoom that put the
+// AI picture's lines back onto the chart line. guides: polylines in 0..1 chart-area coordinates.
+// Returns { dx, dy, s } in chart-area fractions: drawn x = left + W * (dx + 0.5 * (1 - s) + s * u).
+function fitArt(alpha, W, H, guides) {
+  const gw = 160, gh = Math.max(40, Math.round((gw * H) / W)), A = new Float32Array(gw * gh);
+  for (let y = 0; y < H; y++) {
+    const gy = Math.min(gh - 1, Math.floor((y * gh) / H));
+    for (let x = 0; x < W; x++) {
+      const k = gy * gw + Math.min(gw - 1, Math.floor((x * gw) / W)), v = alpha[y * W + x];
+      if (v > A[k]) A[k] = v;
+    }
+  }
+  // where the guide lines are, softened by a couple of cells
+  let G = new Float32Array(gw * gh);
+  for (const pts of guides) {
+    for (let i = 1; i < pts.length; i++) {
+      const a = pts[i - 1], b = pts[i], n = Math.ceil(Math.hypot((b.x - a.x) * gw, (b.y - a.y) * gh)) + 1;
+      for (let k = 0; k <= n; k++) {
+        const x = Math.round((a.x + ((b.x - a.x) * k) / n) * gw), y = Math.round((a.y + ((b.y - a.y) * k) / n) * gh);
+        if (x >= 0 && x < gw && y >= 0 && y < gh) G[y * gw + x] = 1;
+      }
+    }
+  }
+  for (let pass = 0; pass < 2; pass++) {
+    const o = new Float32Array(gw * gh);
+    for (let y = 0; y < gh; y++) for (let x = 0; x < gw; x++) {
+      let s = 0, c = 0;
+      for (let yy = Math.max(0, y - 1); yy <= Math.min(gh - 1, y + 1); yy++) for (let xx = Math.max(0, x - 1); xx <= Math.min(gw - 1, x + 1); xx++) { s += G[yy * gw + xx]; c++; }
+      o[y * gw + x] = s / c;
+    }
+    G = o;
+  }
+  const cells = [];
+  for (let k = 0; k < G.length; k++) if (G[k] > 0.05) cells.push(k % gw, (k / gw) | 0, G[k]);
+  if (!cells.length) return { dx: 0, dy: 0, s: 1 };
+  const score = (dx, dy, s) => {
+    let t = 0;
+    for (let i = 0; i < cells.length; i += 3) {
+      const u = Math.round((cells[i] - dx - gw / 2) / s + gw / 2), v = Math.round((cells[i + 1] - dy - gh / 2) / s + gh / 2);
+      if (u >= 0 && u < gw && v >= 0 && v < gh) t += cells[i + 2] * A[v * gw + u];
+    }
+    return t;
+  };
+  const R = Math.ceil(gw * 0.06), base = score(0, 0, 1);
+  let best = { dx: 0, dy: 0, s: 1, v: base };
+  for (const s of [0.94, 0.97, 1, 1.03, 1.06]) {
+    for (let dy = -R; dy <= R; dy++) for (let dx = -R; dx <= R; dx++) {
+      const v = score(dx, dy, s);
+      if (v > best.v) best = { dx, dy, s, v };
+    }
+  }
+  // move only when it clearly fits better, so a blank or odd picture is left where it is
+  if (best.v < base * 1.15 + 1) return { dx: 0, dy: 0, s: 1 };
+  return { dx: best.dx / gw, dy: best.dy / gh, s: best.s };
+}
+// Builds the layer laid over the chart: one ink colour, lined up with the chart, and with the AI's own copy of the
+// chart line and forecast line erased, because the page draws those itself (otherwise they show twice).
+function buildArtLayer(img, ink, guides) {
+  const W = Math.min(img.naturalWidth || img.width, 1024), H = Math.round(((img.naturalHeight || img.height) * W) / (img.naturalWidth || img.width));
+  const c = document.createElement("canvas"); c.width = W; c.height = H;
+  const g = c.getContext("2d"); g.drawImage(img, 0, 0, W, H);
+  const d = g.getImageData(0, 0, W, H), p = d.data, alpha = inkAlpha(p);
+  const hex = ink.replace("#", ""), ir = parseInt(hex.slice(0, 2), 16), ig = parseInt(hex.slice(2, 4), 16), ib = parseInt(hex.slice(4, 6), 16);
+  for (let i = 0, j = 0; i < p.length; i += 4, j++) { p[i] = ir; p[i + 1] = ig; p[i + 2] = ib; p[i + 3] = Math.round(alpha[j] * 255); }
+  g.putImageData(d, 0, 0);
+  const fit = guides && guides.length ? fitArt(alpha, W, H, guides) : { dx: 0, dy: 0, s: 1 };
+  if (guides) {
+    // guide point u (chart-area fraction) sits at layer fraction (u - dx - 0.5 * (1 - s)) / s
+    const toLayer = (q) => ({ x: ((q.x - fit.dx - 0.5 * (1 - fit.s)) / fit.s) * W, y: ((q.y - fit.dy - 0.5 * (1 - fit.s)) / fit.s) * H });
+    g.globalCompositeOperation = "destination-out"; g.lineCap = "round"; g.lineJoin = "round"; g.lineWidth = 0.014 * W;
+    for (const pts of guides) { g.beginPath(); pts.forEach((q, i) => { const r = toLayer(q); i ? g.lineTo(r.x, r.y) : g.moveTo(r.x, r.y); }); g.stroke(); }
+    g.globalCompositeOperation = "source-over";
+  }
+  return { canvas: c, fit };
+}
+/* art-process:end */
 const isDark = () => false;
 function aiLayer() {
   if (!ai.img) return null;
   const dark = isDark();
   if (ai.layer && ai.dark === dark) return ai.layer;
-  const img = ai.img, W = Math.min(img.naturalWidth, 1024), H = Math.round(img.naturalHeight * W / img.naturalWidth);
-  const c = document.createElement("canvas"); c.width = W; c.height = H;
-  const g = c.getContext("2d"); g.drawImage(img, 0, 0, W, H);
-  try {
-    const d = g.getImageData(0, 0, W, H), p = d.data;
-    const hex = css("--ink").replace("#", ""), ir = parseInt(hex.slice(0, 2), 16), ig = parseInt(hex.slice(2, 4), 16), ib = parseInt(hex.slice(4, 6), 16);
-    for (let i = 0; i < p.length; i += 4) {
-      const lum = 0.3 * p[i] + 0.59 * p[i + 1] + 0.11 * p[i + 2];
-      p[i + 3] = Math.round(clamp((215 - lum) / 120, 0, 1) * 255); // dark strokes stay, paper and light fills go
-      p[i] = ir; p[i + 1] = ig; p[i + 2] = ib; // one ink colour, same as the doodle
-    }
-    g.putImageData(d, 0, 0);
-  } catch (e) { return null; }
-  ai.layer = wobble(c, hash(ai.key || "")); ai.dark = dark;
+  try { const r = buildArtLayer(ai.img, css("--ink"), ai.guides); ai.layer = r.canvas; ai.fit = r.fit; } catch (e) { return null; }
+  ai.dark = dark;
   return ai.layer;
 }
 function loadImg(url) {

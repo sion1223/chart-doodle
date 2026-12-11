@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AI 그림 전후 비교 · Chart Doodle</title>
+<style>
+  body{margin:0;padding:20px;font:14px/1.5 system-ui,sans-serif;background:#f6f6f4;color:#1b1b1b}
+  h1{font-size:20px;margin:0 0 4px} p{margin:0 0 14px;color:#555}
+  .row{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin:0 0 22px}
+  .row h2{grid-column:1/-1;font-size:15px;margin:0}
+  figure{margin:0;background:#fff;border:1px solid #ddd;border-radius:8px;padding:6px}
+  figcaption{font-size:12px;color:#666;margin-top:4px}
+  canvas,img{width:100%;height:auto;display:block}
+  .err{color:#b00}
+</style>
+</head>
+<body>
+<h1>AI 그림: 지금 방식 vs 바뀐 방식</h1>
+<p>Supabase에 저장된 그림(16:9) 12장을 차트 위에 겹쳐 봅니다. 가운데는 지금 사이트의 처리, 오른쪽은 이 브랜치의 처리(자동 정렬 + AI가 다시 그린 차트선 지우기 + 흔들기 효과 없앰)예요. 차트선은 저장된 48점 모양으로 다시 그린 거라 실제 사이트보다 조금 매끈해요.<br>
+실행: 저장소 폴더에서 <code>python -m http.server 8000</code> → <code>http://localhost:8000/tools/art-compare.html</code></p>
+<div id="out"></div>
+<script>
+const STORAGE = "https://tnsxhhdmnbhgzqgwosto.supabase.co/storage/v1/object/public/doodle-art/";
+const INK = "#1d1d1f", W = 640, H = 360;
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
+/* ---- the site's processing before this change (copied from index.html on main) ---- */
+function rngOf(seed) { let a = seed >>> 0; return () => { a |= 0; a = (a + 0x6d2b79f5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
+function wobble(src, seed) {
+  const W = src.width, H = src.height, r = rngOf(seed), amp = W / 280;
+  const a = document.createElement("canvas"); a.width = W; a.height = H; const ag = a.getContext("2d");
+  const f1 = 0.02 + r() * 0.012, f2 = 0.06 + r() * 0.03, p1 = r() * 6, p2 = r() * 6;
+  for (let y = 0; y < H; y += 3) ag.drawImage(src, 0, y, W, 3, Math.sin(y * f1 + p1) * amp + Math.sin(y * f2 + p2) * amp * 0.6, y, W, 3);
+  const b = document.createElement("canvas"); b.width = W; b.height = H; const bg = b.getContext("2d");
+  const f3 = 0.02 + r() * 0.012, f4 = 0.06 + r() * 0.03, p3 = r() * 6, p4 = r() * 6;
+  for (let x = 0; x < W; x += 3) bg.drawImage(a, x, 0, 3, H, x, Math.sin(x * f3 + p3) * amp + Math.sin(x * f4 + p4) * amp * 0.6, 3, H);
+  const c = document.createElement("canvas"); c.width = W; c.height = H; const cg = c.getContext("2d");
+  cg.drawImage(b, 0, 0); cg.globalAlpha = 0.45; cg.drawImage(b, amp * 0.7, amp * 0.5);
+  return c;
+}
+function oldLayer(img) {
+  const W = Math.min(img.naturalWidth, 1024), H = Math.round(img.naturalHeight * W / img.naturalWidth);
+  const c = document.createElement("canvas"); c.width = W; c.height = H;
+  const g = c.getContext("2d"); g.drawImage(img, 0, 0, W, H);
+  const d = g.getImageData(0, 0, W, H), p = d.data;
+  for (let i = 0; i < p.length; i += 4) {
+    const lum = 0.3 * p[i] + 0.59 * p[i + 1] + 0.11 * p[i + 2];
+    p[i + 3] = Math.round(clamp((215 - lum) / 120, 0, 1) * 255); p[i] = 0x1d; p[i + 1] = 0x1d; p[i + 2] = 0x1f;
+  }
+  g.putImageData(d, 0, 0);
+  return wobble(c, 12345);
+}
+
+function chart(g, sig) {
+  g.fillStyle = "#fff"; g.fillRect(0, 0, W, H);
+  g.strokeStyle = "#eee"; g.lineWidth = 1;
+  for (let i = 1; i < 6; i++) { g.beginPath(); g.moveTo(0, i * H / 6); g.lineTo(W, i * H / 6); g.stroke(); }
+  g.strokeStyle = "#8a8f98"; g.lineWidth = 2.2; g.lineJoin = "round"; g.beginPath();
+  sig.forEach((y, i) => { const x = ((i + 0.5) / 48) * W; i ? g.lineTo(x, y * H) : g.moveTo(x, y * H); }); g.stroke();
+}
+const loadImg = (url) => new Promise((res, rej) => { const im = new Image(); im.crossOrigin = "anonymous"; im.onload = () => res(im); im.onerror = () => rej(new Error("load failed")); im.src = url; });
+function panel(title, draw) {
+  const f = document.createElement("figure"), c = document.createElement("canvas"); c.width = W; c.height = H;
+  draw(c.getContext("2d")); const cap = document.createElement("figcaption"); cap.textContent = title;
+  f.append(c, cap); return f;
+}
+
+(async () => {
+  const out = document.getElementById("out");
+  // the new processing is read straight out of index.html, so this page always tests what the site runs
+  const html = await (await fetch("../index.html")).text();
+  const seg = html.slice(html.indexOf("/* art-process:start"), html.indexOf("/* art-process:end */"));
+  const { buildArtLayer } = new Function("clamp", seg + "; return { buildArtLayer };")(clamp);
+  const samples = await (await fetch("art-samples.json")).json();
+  for (const s of samples) {
+    const row = document.createElement("div"); row.className = "row";
+    const h = document.createElement("h2"); h.textContent = `${s.char} (${s.dir > 0 ? "상승" : "하락"}) · ${s.path}`; row.append(h); out.append(row);
+    let img;
+    try { img = await loadImg(STORAGE + s.path); } catch (e) { const p = document.createElement("p"); p.className = "err"; p.textContent = "그림을 못 불러왔어요"; row.append(p); continue; }
+    const raw = document.createElement("figure"); const ri = img.cloneNode(); const rc = document.createElement("figcaption"); rc.textContent = "AI가 보낸 원본"; raw.append(ri, rc);
+    const guide = [s.sig.map((y, i) => ({ x: (i + 0.5) / 48, y }))];
+    const before = panel("지금: 흔들기 + 겹치기, 위치 그대로", (g) => { chart(g, s.sig); g.drawImage(oldLayer(img), 0, 0, W, H); });
+    let fitTxt = "";
+    const after = panel("", (g) => {
+      chart(g, s.sig);
+      const { canvas, fit } = buildArtLayer(img, INK, guide);
+      g.drawImage(canvas, (fit.dx + 0.5 * (1 - fit.s)) * W, (fit.dy + 0.5 * (1 - fit.s)) * H, W * fit.s, H * fit.s);
+      fitTxt = `바뀐 방식: 이동 ${(fit.dx * 100).toFixed(1)}%, ${(fit.dy * 100).toFixed(1)}% · 크기 ×${fit.s}`;
+    });
+    after.querySelector("figcaption").textContent = fitTxt;
+    row.append(raw, before, after);
+  }
+})().catch((e) => { document.getElementById("out").textContent = "오류: " + e.message; });
+</script>
+</body>
+</html>

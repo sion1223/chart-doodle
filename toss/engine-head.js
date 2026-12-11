@@ -9,7 +9,7 @@ let AI_ON = true;
 const TFS = ["d", "w", "m", "h", "y"];
 const TF_BASE = { d: "d", w: "w", m: "m", h: "m", y: "m" };
 const TF_SHOW = { d: 120, w: 104, m: 120, h: 60, y: 60 };
-const ai = { key: null, img: null, layer: null, dark: null, state: "", sim: 0 };
+const ai = { key: null, img: null, layer: null, fit: null, guides: null, dark: null, state: "", sim: 0 };
 let animating = false, currentFrame = null;
 let lastPick = null, lastRank = [], animId = 0;
 // Toss light palette (TDS grey/red/blue) for canvas drawing

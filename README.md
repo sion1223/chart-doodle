@@ -30,8 +30,9 @@ Pick a stock or coin and the site scribbles a character on the chart, then "pred
 
 1. 페이지가 "차트 선 + 예측 경로"를 48개 점의 모양 벡터로 만들어 보냄
 2. 함수가 `doodle_art` 테이블(pgvector)에서 같은 캐릭터 중 가장 가까운 모양을 찾고, 차이가 작으면(RMS 0.09 이하) 그 그림을 재사용
-3. 없으면 선 스케치를 BAZE 이미지 API(기본 `gemini-3.1-flash-lite-image`)로 보내 새로 그리고, Storage `doodle-art` 버킷과 테이블에 저장
-4. IP당 하루 20장, 전체 하루 150장까지만 새로 생성 (비용 보호)
+3. 없으면 선 스케치를 BAZE 이미지 API(기본 `gemini-3.1-flash-lite-image`)로 보내 새로 그리고(그림체는 `DOODLE_STYLE`, 기본 `marker2`), Storage `doodle-art` 버킷과 테이블에 저장
+4. 페이지가 받은 그림을 한 가지 잉크색으로 바꾸고, 차트선에 맞게 위치·크기를 자동으로 맞춘 다음(최대 6%), AI가 다시 그린 차트선·예측선은 지워요. 차트선은 페이지가 직접 그리니까 두 줄로 겹쳐 보이지 않게 하려는 거예요
+5. IP당 하루 20장, 전체 하루 150장까지만 새로 생성 (비용 보호)
 
 필요한 Supabase Edge Function 시크릿:
 
@@ -39,8 +40,11 @@ Pick a stock or coin and the site scribbles a character on the chart, then "pred
 | --- | --- | --- |
 | `BAZE_API_KEY` | 예 | BAZE API 키 |
 | `BAZE_IMAGE_MODEL` | 아니오 | 이미지 모델 바꾸기 |
+| `DOODLE_STYLE` | 아니오 | 그림체: `marker2`(기본, 굵은 마커 낙서), `crayon2`(크레파스), `mspaint`(예전 방식). 그림체마다 저장 그림을 따로 써요 |
 | `DOODLE_IP_DAILY_LIMIT` / `DOODLE_GLOBAL_DAILY_LIMIT` | 아니오 | 하루 생성 한도 |
-| `DOODLE_MATCH_RMS` | 아니오 | 재사용 기준. 클수록 더 자주 재사용 |
+| `DOODLE_MATCH_RMS` | 아니오 | 재사용 기준(기본 0.06). 클수록 더 자주 재사용 |
+
+저장된 그림이 지금 처리와 바뀐 처리에서 어떻게 보이는지는 `tools/art-compare.html`에서 비교할 수 있어요(아래 로컬 실행 후 `/tools/art-compare.html`).
 
 DB 구조는 `supabase/migrations/`에 있습니다. 함수 재배포:
 
